@@ -1439,6 +1439,94 @@ class RegistryFile(CacheBudgetBase):
         self.assertNotIn("within", out.getvalue())
         self.assertFalse(os.path.exists(where), "no lock to be had: cleaned up as before")
 
+    # --- remove_held: one file from a cache another live process registered ---------------
+
+    def held(self, cap=KB, hold=True):
+        """Another process's `shared` cache with one file in it; returns the file's path."""
+        theirs = os.path.join(self.tmp, "theirs")
+        os.makedirs(theirs, exist_ok=True)
+        self.plant(999990, [{"name": "shared", "dir": theirs, "cap": cap}], hold=hold)
+        path = os.path.join(theirs, "a.bin")
+        with open(path, "wb") as fh:
+            fh.write(b"x" * 300)
+        return path
+
+    def test_remove_held_deletes_the_file_and_records_it_under_that_cache(self):
+        path = self.held()
+        self.assertFalse(cb.registered("shared"))
+        self.assertTrue(cb.remove_held("shared", path, "verified-upload"))
+        self.assertFalse(os.path.exists(path))
+        [ev] = self.events()
+        self.assertEqual((ev["event"], ev["cache"], ev["entry"], ev["bytes"], ev["reason"],
+                          ev["held_by"]), ("remove", "shared", "a.bin", 300, "verified-upload",
+                                           999990))
+        self.assertFalse(cb.registered("shared"), "nothing is registered by the call")
+
+    def test_remove_held_takes_the_machine_lock(self):
+        path = self.held()
+        depths = []
+        real = os.unlink
+
+        def unlink(p, *a, **kw):
+            depths.append(cb.held_here())
+            return real(p, *a, **kw)
+        with unittest.mock.patch.object(cb.os, "unlink", unlink):
+            self.assertTrue(cb.remove_held("shared", path, "r"))
+        self.assertEqual(depths, [1])
+
+    def test_remove_held_refuses_without_a_live_row(self):
+        path = self.held(hold=False)            # its owner has ended
+        self.assertFalse(cb.remove_held("shared", path, "r"))
+        self.assertTrue(os.path.exists(path))
+        [ev] = self.events()
+        self.assertEqual((ev["event"], ev["why"]), ("refuse", "no live process has registered it"))
+        self.assertFalse(cb.remove_held("other-name", path, "r"))
+
+    def test_remove_held_refuses_a_path_outside_the_row_s_directory(self):
+        self.held()
+        elsewhere = os.path.join(self.tmp, "elsewhere.bin")
+        with open(elsewhere, "wb") as fh:
+            fh.write(b"y")
+        for path in (elsewhere, os.path.join(self.tmp, "theirs")):
+            self.assertFalse(cb.remove_held("shared", path, "r"))
+        self.assertTrue(os.path.exists(elsewhere))
+        self.assertEqual({e["why"] for e in self.events()}, {"outside the cache"})
+
+    def test_remove_held_refuses_an_uncapped_row(self):
+        path = self.held(cap=None)
+        self.assertFalse(cb.remove_held("shared", path, "r"))
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(self.events()[0]["why"], "no cap")
+
+    def test_remove_held_refuses_a_write_in_progress_and_a_link(self):
+        path = self.held()
+        part = path + ".part"
+        os.rename(path, part)
+        self.assertFalse(cb.remove_held("shared", part, "r"))
+        self.assertTrue(os.path.exists(part))
+        link = os.path.join(self.tmp, "theirs", "link.bin")
+        os.symlink(part, link)
+        self.assertFalse(cb.remove_held("shared", link, "r"))
+        self.assertTrue(os.path.lexists(link))
+        self.assertEqual([e["why"] for e in self.events()], ["in progress", "not a file"])
+
+    def test_remove_held_of_a_file_already_gone_is_true_and_records_nothing(self):
+        path = self.held()
+        os.unlink(path)
+        self.assertTrue(cb.remove_held("shared", path, "r"))
+        self.assertEqual(self.events(), [])
+
+    def test_remove_held_is_false_while_dark(self):
+        path = self.held()
+        os.environ.pop("NETRADIO_CACHE_ROOT")
+        self.assertFalse(cb.remove_held("shared", path, "r"))
+        self.assertTrue(os.path.exists(path))
+
+    def test_remove_keeps_its_key_error_for_a_name_another_process_registered(self):
+        path = self.held()
+        with self.assertRaises(KeyError):
+            cb.remove("shared", path, "r")
+
 
 
 
