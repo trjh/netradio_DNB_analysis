@@ -4,9 +4,9 @@ one disk floor.
 A cache is one directory (subdirectories included) that the owning module registers once, at
 import, with the settings below. Every file under the directory is an entry. The owning module
 calls `reserve(name, nbytes)` before it writes an entry and `commit(name, path)` after the entry
-has landed; every deletion of an entry goes through `remove(name, path, reason)` or through the
-eviction run. Nothing here scans the disk for caches: a directory nobody registered is never
-touched.
+has landed; every deletion of an entry goes through `remove(name, path, reason)`, through
+`remove_held` (below) or through the eviction run. Nothing here scans the disk for caches: a
+directory nobody registered is never touched.
 
 Settings per cache (`register`), each overridable from the environment, where `<NAME>` is the
 cache's name in upper case:
@@ -102,6 +102,11 @@ held flag and companions), `status()` (every cache), `volume()` (the floor and o
 a cache sits on, no scan), `refusals()` (every refused registration, by name), `held_here()` (this thread's depth inside the machine lock),
 `record_event(...)`, `read_settings(name, ...)` (a cache's settings as the environment would set
 them, without registering it) and `parse_number(text, default, what)`.
+
+One write acts on a cache another process registered: `remove_held(name, path, reason)` deletes
+one file from it, so a short command never registers a second owner of a long-running process's
+cache. It refuses without a live row for the name, outside the row's directory and when the
+row's cap is None.
 """
 
 import atexit
@@ -1137,6 +1142,66 @@ def remove(name, path, reason):
             return False
         _STATS[name]["removed"] += 1
         _record("remove", name, _rel(rec, path), nbytes, reason)
+        return True
+
+
+def _held_row(name):
+    """(the row of `name` that another live process registered, with its pid and process), or
+    (None, why not)."""
+    for proc in other_processes():
+        for row in proc.get("caches") or []:
+            if isinstance(row, dict) and row.get("name") == name:
+                return dict(row, pid=proc.get("pid"), process=proc.get("process")), None
+    return None, "no live process has registered it"
+
+
+def remove_held(name, path, reason):
+    """Delete one file from a cache that ANOTHER live process registered, for a reason the
+    caller names: a command that removes a file from a long-running process's cache without a
+    second owner. The cache's row is read from the registry file under the machine lock, and
+    the call refuses (and records why) when no live process has a row for `name`, when `path`
+    is not inside that row's directory, when the row's cap is None (an uncapped directory holds
+    originals, not a cache), and when the file is a write in progress. The owner's pin and
+    companions live in the owner's process and cannot be asked here: the file alone is deleted,
+    and the caller proves first that it may go. A name this process registered goes through
+    `remove()`. Records the removal under `name` as `remove()` does. Returns True when the file
+    is gone; False while dark."""
+    if not enabled():
+        return False
+    with _machine_lock():
+        row, why = _held_row(name)
+        if row is not None and not row.get("dir"):
+            row, why = None, "its registry row names no directory"
+        if row is None:
+            _record("refuse", name, path, reason=reason, op="remove", why=why)
+            return False
+        rec = {"dir": row["dir"]}
+        if not _inside(rec, path):
+            _record("refuse", name, path, reason=reason, op="remove", why="outside the cache",
+                    held_by=row["pid"])
+            return False
+        entry = _rel(rec, path)
+        if row.get("cap") is None:
+            _record("refuse", name, entry, reason=reason, op="remove", why="no cap",
+                    held_by=row["pid"])
+            return False
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+            _record("refuse", name, entry, reason=reason, op="remove", why="not a file",
+                    held_by=row["pid"])
+            return False
+        if _held_one({"pinned": None}, path):
+            _record("refuse", name, entry, reason=reason, op="remove", why="in progress",
+                    held_by=row["pid"])
+            return False
+        try:
+            nbytes = os.path.getsize(path)
+            os.unlink(path)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            print("cache_budget: could not remove %s: %s" % (path, exc))
+            return False
+        _record("remove", name, entry, nbytes, reason, held_by=row["pid"])
         return True
 
 
